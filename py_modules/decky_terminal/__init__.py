@@ -8,6 +8,7 @@ import decky
 
 from . import environment
 from .common import Common
+from .io_server import IOServer
 from .nato import phoneticize
 from .terminal import Terminal
 from .tmux import Tmux
@@ -19,9 +20,13 @@ class DeckyTerminal:
     def __init__(self) -> None:
         self._terminal_sessions: Dict[str, Terminal] = dict()
         self.tmux: Optional[Tmux] = None
+        self.io_server: Optional[IOServer] = None
 
     # LIFECYCLE =============================================
     async def setup(self):
+        self.io_server = IOServer(self.get_terminal)
+        await self.io_server.start()
+
         config = await self.get_config()
         if config.get("persistent_sessions", True):
             self.tmux = Tmux.detect(decky.DECKY_PLUGIN_RUNTIME_DIR)
@@ -51,6 +56,12 @@ class DeckyTerminal:
         for terminal in list(self._terminal_sessions.values()):
             await terminal.shutdown(kill_session=False)
         self._terminal_sessions = dict()
+        if self.io_server is not None:
+            await self.io_server.stop()
+            self.io_server = None
+
+    def get_io_endpoint(self) -> Optional[dict]:
+        return self.io_server.endpoint() if self.io_server is not None else None
 
     async def uninstall(self, cleanup_delay: float = 60):
         # Decky calls this before every update too: keep the sessions and let
@@ -59,6 +70,9 @@ class DeckyTerminal:
             for terminal in list(self._terminal_sessions.values()):
                 await terminal.shutdown(kill_session=True)
             self._terminal_sessions = dict()
+            if self.io_server is not None:
+                await self.io_server.stop()
+                self.io_server = None
             return
 
         await self.unload()
@@ -201,4 +215,5 @@ class DeckyTerminal:
 
     # NOTIFICATIONS =========================================
     async def _on_bell(self, terminal: Terminal):
-        await decky.emit("terminal_bell", terminal.id, terminal.title)
+        # only the id: Decky logs event arguments, titles can describe your work
+        await decky.emit("terminal_bell", terminal.id)

@@ -91,6 +91,9 @@ class Plugin:
         except:
             return False
 
+    async def get_io_endpoint(self) -> Optional[dict]:
+        return Plugin.decky_terminal.get_io_endpoint()
+
     async def get_config(self) -> str:
         return await Plugin.decky_terminal.get_config()
 

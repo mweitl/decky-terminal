@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s tests -v
 """
 
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -11,6 +12,8 @@ import sys
 import tempfile
 import types
 import unittest
+
+import aiohttp
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "py_modules"))
@@ -46,12 +49,6 @@ def tearDownModule():
         os.remove(socket)
 
 
-def output_of(terminal_id):
-    return "".join(
-        args[0] for event, args in decky_stub.events if event == "terminal_output#" + terminal_id
-    )
-
-
 async def wait_for(predicate, timeout=5.0):
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
@@ -59,6 +56,40 @@ async def wait_for(predicate, timeout=5.0):
             return True
         await asyncio.sleep(0.05)
     return predicate()
+
+
+class Client:
+    """What the terminal page does: a WebSocket on the private I/O server."""
+
+    def __init__(self):
+        self.out = []
+        self.close_code = None
+
+    async def open(self, dt, terminal_id, protocol=None):
+        endpoint = dt.get_io_endpoint()
+        self.session = aiohttp.ClientSession()
+        self.ws = await self.session.ws_connect(
+            "http://127.0.0.1:%d/terminal/%s" % (endpoint["port"], terminal_id),
+            protocols=[protocol or endpoint["protocol"]],
+        )
+        self.reader = asyncio.ensure_future(self._read())
+        return self
+
+    async def _read(self):
+        async for msg in self.ws:
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                self.out.append(msg.data)
+        self.close_code = self.ws.close_code
+
+    def text(self):
+        return "".join(self.out)
+
+    async def send(self, **message):
+        await self.ws.send_str(json.dumps(message))
+
+    async def close(self):
+        await self.ws.close()
+        await self.session.close()
 
 
 class ScannerTest(unittest.TestCase):
@@ -85,37 +116,41 @@ class ScannerTest(unittest.TestCase):
 class TmuxSessionTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         decky_stub.events.clear()
+        self.clients = []
         self.dt = DeckyTerminal()
         await self.dt.setup()
         self.assertIsNotNone(self.dt.tmux)
 
     async def asyncTearDown(self):
+        for client in self.clients:
+            await client.close()
         await self.dt.unload()
         await self.dt.tmux.kill_server()
 
+    async def connect(self, tid):
+        client = await Client().open(self.dt, tid)
+        self.clients.append(client)
+        await client.send(r=[30, 100])
+        await client.send(refresh=True)
+        return client
+
     async def start(self):
         tid = await self.dt.create_terminal()
-        term = self.dt.get_terminal(tid)
-        term.subscribe()
-        await term.change_window_size(30, 100)
-        await term.send_current_buffer()
-        return tid, term
+        return tid, self.dt.get_terminal(tid), await self.connect(tid)
 
     async def test_unicode_path_bell_title_resize(self):
-        tid, term = await self.start()
+        tid, term, client = await self.start()
 
-        await term.send_input("printf 'h\\303\\251llo \\342\\234\\273\\n'; command -v claude || echo NO-CLAUDE\r")
-        self.assertTrue(await wait_for(lambda: "héllo ✻" in output_of(tid)), output_of(tid)[-500:])
+        await client.send(i="printf 'h\\303\\251llo \\342\\234\\273\\n'; command -v claude || echo NO-CLAUDE\r")
+        self.assertTrue(await wait_for(lambda: "héllo ✻" in client.text()), client.text()[-500:])
         expected = os.path.expanduser("~/.local/bin/claude")
         if os.path.exists(expected):
-            self.assertTrue(await wait_for(lambda: expected in output_of(tid)), output_of(tid)[-500:])
-        self.assertNotIn("\ufffd", output_of(tid))
+            self.assertTrue(await wait_for(lambda: expected in client.text()), client.text()[-500:])
+        self.assertNotIn("\ufffd", client.text())
 
-        await term.send_input("printf '\\033]2;my-title\\007'; printf '\\a'\r")
+        await client.send(i="printf '\\033]2;my-title\\007'; printf '\\a'\r")
         self.assertTrue(await wait_for(lambda: term.title == "my-title"), term.title)
-        self.assertTrue(
-            await wait_for(lambda: any(e == "terminal_bell" for e, _ in decky_stub.events))
-        )
+        self.assertTrue(await wait_for(lambda: ("terminal_bell", (tid,)) in decky_stub.events))
 
         rc, size = await self.dt.tmux.run(
             "list-windows", "-t", "=" + self.dt.tmux.session_name(tid), "-F", "#{window_width}x#{window_height}"
@@ -125,29 +160,55 @@ class TmuxSessionTest(unittest.IsolatedAsyncioTestCase):
         rc, env = await self.dt.tmux.run("show-environment", "-g")
         self.assertNotIn("LD_LIBRARY_PATH", env)
 
-    async def test_session_survives_plugin_restart(self):
-        tid, term = await self.start()
-        await term.send_input("export MARK=persist-42; echo ready-$MARK\r")
-        self.assertTrue(await wait_for(lambda: "ready-persist-42" in output_of(tid)))
+    async def test_nothing_goes_through_decky_events(self):
+        tid, term, client = await self.start()
+        await client.send(i="echo secret-token-123\r")
+        self.assertTrue(await wait_for(lambda: "secret-token-123" in client.text()))
+        await client.send(i="printf '\\033]2;my secret task\\007'; printf '\\a'\r")
+        self.assertTrue(await wait_for(lambda: any(e == "terminal_bell" for e, _ in decky_stub.events)))
+        # Decky logs event arguments verbatim: only ids may pass through it
+        for event, args in decky_stub.events:
+            self.assertFalse(event.startswith("terminal_output"), event)
+            self.assertNotIn("secret", json.dumps(args))
 
-        await self.dt.unload()  # Decky stops the plugin
+    async def test_binary_frames_are_raw_pty_input(self):
+        tid, term, client = await self.start()
+        await client.ws.send_bytes(b"echo bin-\xc3\xb6k\r")
+        self.assertTrue(await wait_for(lambda: "bin-ök" in client.text()), client.text()[-300:])
+
+    async def test_rejects_wrong_secret_and_unknown_terminal(self):
+        tid, _, _ = await self.start()
+        with self.assertRaises(aiohttp.WSServerHandshakeError) as ctx:
+            await Client().open(self.dt, tid, protocol="dt.wrong")
+        self.assertEqual(ctx.exception.status, 403)
+
+        client = await Client().open(self.dt, "does-not-exist")
+        self.clients.append(client)
+        self.assertTrue(await wait_for(lambda: client.close_code is not None))
+        self.assertEqual(client.close_code, 4404)
+
+    async def test_session_survives_plugin_restart(self):
+        tid, term, client = await self.start()
+        await client.send(i="export MARK=persist-42; echo ready-$MARK\r")
+        self.assertTrue(await wait_for(lambda: "ready-persist-42" in client.text()))
+
+        started = asyncio.get_running_loop().time()
+        await self.dt.unload()  # Decky stops the plugin, with the page still connected
+        self.assertLess(asyncio.get_running_loop().time() - started, 3.0)
+        self.assertTrue(await wait_for(lambda: client.close_code is not None))
         self.assertTrue(await self.dt.tmux.has_session(tid))
 
-        decky_stub.events.clear()
         self.dt = DeckyTerminal()
-        await self.dt.setup()  # Decky starts it again
-        restored = self.dt.get_terminal(tid)
-        self.assertIsNotNone(restored)
-        restored.subscribe()
-        await restored.change_window_size(30, 100)
-        await restored.send_current_buffer()
-        self.assertTrue(await wait_for(lambda: "ready-persist-42" in output_of(tid)), output_of(tid)[-500:])
+        await self.dt.setup()  # Decky starts it again, with a new port and secret
+        self.assertIsNotNone(self.dt.get_terminal(tid))
+        restored = await self.connect(tid)
+        self.assertTrue(await wait_for(lambda: "ready-persist-42" in restored.text()), restored.text()[-500:])
 
-        await restored.send_input("echo still-$MARK\r")
-        self.assertTrue(await wait_for(lambda: "still-persist-42" in output_of(tid)))
+        await restored.send(i="echo still-$MARK\r")
+        self.assertTrue(await wait_for(lambda: "still-persist-42" in restored.text()))
 
     async def test_uninstall_hook_keeps_sessions_for_updates(self):
-        tid, _ = await self.start()
+        tid, _, _ = await self.start()
         # Decky runs the uninstall hook before an update; the plugin dir comes back
         await self.dt.uninstall(cleanup_delay=0.5)
         await asyncio.sleep(1.2)
@@ -157,26 +218,39 @@ class TmuxSessionTest(unittest.IsolatedAsyncioTestCase):
         decky_stub.DECKY_PLUGIN_DIR = os.path.join(_tmp, "removed-plugin")
         try:
             await self.dt.uninstall(cleanup_delay=0.5)
-            self.assertTrue(await wait_for(lambda: False, timeout=1.2) is False)
+            await asyncio.sleep(1.2)
             self.assertFalse(await self.dt.tmux.has_session(tid))
         finally:
             decky_stub.DECKY_PLUGIN_DIR = os.path.join(_tmp, "plugin")
 
     async def test_exit_and_remove(self):
-        tid, term = await self.start()
-        await term.send_input("exit\r")
+        tid, term, client = await self.start()
+        await client.send(i="exit\r")
         self.assertTrue(await wait_for(lambda: term.completed))
         self.assertFalse(await self.dt.tmux.has_session(tid))
 
-        tid2, _ = await self.start()
+        tid2, _, client2 = await self.start()
         await self.dt.remove_terminal(tid2)
         self.assertFalse(await self.dt.tmux.has_session(tid2))
         self.assertIsNone(self.dt.get_terminal(tid2))
+        self.assertTrue(await wait_for(lambda: client2.close_code == 4404))
+
+
+class FakeSocket:
+    closed = False
+
+    def __init__(self):
+        self.out = []
+
+    async def send_str(self, data):
+        self.out.append(data)
+
+    async def close(self, code=1000, message=b""):
+        self.closed = True
 
 
 class DirectModeTest(unittest.IsolatedAsyncioTestCase):
     async def test_direct_shell_with_split_utf8(self):
-        decky_stub.events.clear()
         from decky_terminal import environment
 
         term = Terminal(
@@ -186,11 +260,12 @@ class DirectModeTest(unittest.IsolatedAsyncioTestCase):
             cwd=environment.home_dir(),
             tmux=None,
         )
-        term.subscribe()
+        sock = FakeSocket()
+        term.attach(sock)
         await term.start()
         await term.send_input("printf '\\342\\234'; sleep 0.2; printf '\\273 done\\n'\r")
-        self.assertTrue(await wait_for(lambda: "✻ done" in output_of("direct-1")), output_of("direct-1")[-300:])
-        self.assertNotIn("\ufffd", output_of("direct-1"))
+        self.assertTrue(await wait_for(lambda: "✻ done" in "".join(sock.out)), "".join(sock.out)[-300:])
+        self.assertNotIn("\ufffd", "".join(sock.out))
         await term.shutdown()
         self.assertIsNone(term.master_fd)
 

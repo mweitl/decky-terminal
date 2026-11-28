@@ -8,7 +8,7 @@ import {
   GamepadButton,
   staticClasses,
 } from "@decky/ui";
-import { call, addEventListener, removeEventListener } from "@decky/api";
+import { call } from "@decky/api";
 import { VFC, useRef, useState, useEffect } from "react";
 import { IDisposable, Terminal as XTermTerminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -17,6 +17,7 @@ import XTermCSS from "../common/xterm_css";
 import { FaArrowDown, FaArrowLeft, FaArrowRight, FaArrowUp, FaChevronCircleLeft, FaExpand, FaKeyboard, FaTerminal } from "react-icons/fa";
 import { IconDialogButton } from "../common/components";
 import { getLastOpenedTerminal, setFocusedTerminal } from "../state";
+import { TerminalSocket } from "../io";
 
 const DEFAULT_FONT_FAMILY = "Hack, 'DejaVu Sans Mono', 'Noto Sans Mono', monospace";
 
@@ -40,6 +41,70 @@ const useTerminalId = (): string => {
   return fromPath?.[1] ?? getLastOpenedTerminal() ?? '';
 };
 
+// Mouse wheel, handled on our container in the capture phase instead of
+// relying on xterm's handler (which silently drops events when it measured a
+// row height of 0). With mouse tracking on (always under tmux) the app gets
+// wheel reports, exactly as xterm would encode them: tmux scrolls its history
+// or passes them on, e.g. to Claude Code's fullscreen view.
+const WHEEL_STEP_PX = 50;
+
+function installWheelHandler(
+  container: HTMLElement,
+  xterm: XTermTerminal,
+  send: (data: string, binary: boolean) => void,
+) {
+  const win = (container.ownerDocument.defaultView ?? window) as any;
+  const debug = (win.__deckyTerminalDebug ??= { wheel: 0, reports: 0 });
+  let remainder = 0;
+
+  container.addEventListener('wheel', (ev: WheelEvent) => {
+    debug.wheel += 1;
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    // one report per wheel notch, like xterm; small touchpad deltas add up
+    const px = ev.deltaMode === 1 ? ev.deltaY * 20 : ev.deltaMode === 2 ? ev.deltaY * 400 : ev.deltaY;
+    let delta = px;
+    if (Math.abs(px) < WHEEL_STEP_PX) {
+      remainder += px;
+      if (Math.abs(remainder) < WHEEL_STEP_PX) return;
+      delta = remainder;
+    }
+    remainder = 0;
+    const up = delta < 0;
+    const count = 1;
+    const steps = up ? -1 : 1;
+
+    const mode = xterm.modes.mouseTrackingMode;
+    const encoding: string = (xterm as any)._core?.coreMouseService?.activeEncoding || 'SGR';
+    debug.last = { deltaY: ev.deltaY, deltaMode: ev.deltaMode, steps, mode, encoding };
+
+    if (mode !== 'none') {
+      const screen = xterm.element?.querySelector('.xterm-screen') ?? container;
+      const rect = screen.getBoundingClientRect();
+      const col = Math.min(xterm.cols, Math.max(1, Math.floor((ev.clientX - rect.left) / (rect.width / xterm.cols)) + 1));
+      const row = Math.min(xterm.rows, Math.max(1, Math.floor((ev.clientY - rect.top) / (rect.height / xterm.rows)) + 1));
+      const button = (up ? 64 : 65) + (ev.shiftKey ? 4 : 0) + (ev.altKey ? 8 : 0) + (ev.ctrlKey ? 16 : 0);
+      for (let i = 0; i < count; i++) {
+        if (encoding === 'DEFAULT') {
+          send('\x1b[M' + String.fromCharCode(32 + button, 32 + col, 32 + row), true);
+        } else if (encoding === 'SGR_PIXELS') {
+          send(`\x1b[<${button};${Math.round(ev.clientX - rect.left) + 1};${Math.round(ev.clientY - rect.top) + 1}M`, false);
+        } else {
+          send(`\x1b[<${button};${col};${row}M`, false);
+        }
+        debug.reports += 1;
+      }
+    } else if (xterm.buffer.active.type === 'alternate') {
+      // full-screen apps without mouse support: arrow keys, like most terminals
+      const key = (xterm.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + (up ? 'A' : 'B');
+      send(key.repeat(count * 3), false);
+    } else {
+      xterm.scrollLines((up ? -3 : 3) * count);
+    }
+  }, { capture: true, passive: false });
+}
+
 const Terminal: VFC = () => {
   const id = useTerminalId();
   const [loaded, setLoaded] = useState(false);
@@ -52,12 +117,15 @@ const Terminal: VFC = () => {
   const xtermRef = useRef<XTermTerminal | null>(null);
   const xtermDiv = useRef<HTMLDivElement | null>(null);
   const fakeInputRef = useRef<typeof TextField | null>(null);
-  const eventListenerRef = useRef<Function | null>(null);
+  const socketRef = useRef<TerminalSocket | null>(null);
+  const lastSizeRef = useRef<[number, number] | null>(null);
 
   const xtermOnDataRef = useRef<IDisposable | null>(null);
+  const xtermOnBinaryRef = useRef<IDisposable | null>(null);
 
-  const sendInput = async (input: string) => {
-    await call<[terminal_id: string, input: string], void>("send_terminal_input", id, input);
+  // all terminal I/O goes over the private socket (see ../io.ts)
+  const sendInput = (input: string) => {
+    socketRef.current?.input(input);
   };
 
   const wrappedConnectIO = async () => {
@@ -72,10 +140,6 @@ const Terminal: VFC = () => {
     const config = await call<[], string[]>("get_config");
     setConfig(config);
     return config;
-  }
-
-  const updateTitle = async (title: string): Promise<void> => {
-    await call<[terminal_id: string, title: string], string[]>("set_terminal_title", id, title);
   }
 
   const connectIO = async () => {
@@ -132,39 +196,31 @@ const Terminal: VFC = () => {
       }
 
       console.log('Setting up xterm event handlers...');
-      xterm.onTitleChange((title: string) => {
-        console.log('Title changed:', title);
-        setTitle(title)
-        updateTitle(title)
-      });
+      // the backend tracks titles itself; sending them back would log them
+      xterm.onTitleChange((title: string) => setTitle(title));
 
-      // Debug: Log when event handler is attached
-      console.log('Detaching onData handler if it exists...');
-      if (xtermOnDataRef.current) {
-        xtermOnDataRef.current.dispose();
-        xtermOnDataRef.current = null;
+      xtermOnDataRef.current?.dispose();
+      xtermOnBinaryRef.current?.dispose();
+      socketRef.current?.dispose();
+
+      const socket = new TerminalSocket(
+        id,
+        (data) => xterm.write(data),
+        (status) => {
+          if (status === 'gone') {
+            xterm.write("\r\n\x1b[2m--- This terminal no longer exists. ---\x1b[0m\r\n");
+          }
+        },
+      );
+      socketRef.current = socket;
+      if (lastSizeRef.current) {
+        socket.resize(...lastSizeRef.current);
       }
 
-      console.log('Attaching onData handler...');
-      xtermOnDataRef.current = xterm.onData((data: string) => {
-        sendInput(data);
-      });
-      console.log('onData handler attached');
+      xtermOnDataRef.current = xterm.onData((data: string) => socket.input(data));
+      xtermOnBinaryRef.current = xterm.onBinary((data: string) => socket.binary(data));
 
-      // Set up event listener for terminal output first
-      const unsubscribe = addEventListener<[string]>(`terminal_output#${id}`, function terminalOutput(data) {
-        xterm.write(data);
-      });
-
-      // Then subscribe to terminal and request initial buffer
-      console.log('Subscribing to terminal...');
-      const res = await call<[terminal_id: string], void>("subscribe_terminal", id);
-      console.log('Terminal subscription:', res);
-
-      // Request initial buffer
-      await call<[terminal_id: string], void>("send_terminal_buffer", id);
-
-      eventListenerRef.current = unsubscribe;
+      await socket.connect();
       console.log('Terminal setup complete');
 
     } catch (error) {
@@ -240,6 +296,11 @@ const Terminal: VFC = () => {
       textarea.addEventListener('focus', () => { captureKeys(); setFocusedTerminal(id, textarea.ownerDocument); });
       textarea.addEventListener('blur', () => { captureKeys(); setFocusedTerminal(null); });
     }
+
+    installWheelHandler(div, xterm, (data, binary) => {
+      if (binary) socketRef.current?.binary(data);
+      else sendInput(data);
+    });
     
     // 3. Configure initial size and focus
     console.log('Configuring terminal size...');
@@ -324,18 +385,12 @@ const Terminal: VFC = () => {
 
     // Clean up function for handling unmount
     return () => {
-      // Clean up event listener
-      if (eventListenerRef.current) {
-        removeEventListener(`terminal_output#${id}`, eventListenerRef.current as any);
-        eventListenerRef.current = null;
-      }
-
-      try {
-        // Unsubscribe from terminal
-        call<[terminal_id: string], void>("unsubscribe_terminal", id);
-      } catch(e) {
-        console.error('unregister error', e)
-      }
+      xtermOnDataRef.current?.dispose();
+      xtermOnDataRef.current = null;
+      xtermOnBinaryRef.current?.dispose();
+      xtermOnBinaryRef.current = null;
+      socketRef.current?.dispose();
+      socketRef.current = null;
 
       if (xtermRef.current) {
         // first clear the xterm
@@ -349,12 +404,8 @@ const Terminal: VFC = () => {
 
 
   const setWindowSize = async (rows: number, cols: number) => {
-    await call<[terminal_id: string, rows: number, cols: number], number>(
-      "change_terminal_window_size",
-      id,
-      rows,
-      cols
-    );
+    lastSizeRef.current = [rows, cols];
+    socketRef.current?.resize(rows, cols);
   }
 
   const openKeyboard = () => {

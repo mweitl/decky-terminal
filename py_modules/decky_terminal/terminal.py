@@ -8,7 +8,7 @@ import signal
 import struct
 import termios
 import time
-from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 import decky
 
@@ -115,7 +115,7 @@ class Terminal:
         self.process: Optional[asyncio.subprocess.Process] = None
         self.master_fd: Optional[int] = None
         self.client_tty: Optional[str] = None
-        self.is_subscribed = False
+        self._sockets: Set = set()
         self.completed = False
         self.exitcode: Optional[int] = None
 
@@ -220,6 +220,10 @@ class Terminal:
         if self.persistent and kill_session:
             await self.tmux.kill_session(self.id)
 
+        if kill_session:
+            for ws in list(self._sockets):
+                asyncio.ensure_future(ws.close(code=4404, message=b"terminal closed"))
+
         for task in self._tasks:
             task.cancel()
         self._tasks.clear()
@@ -254,9 +258,12 @@ class Terminal:
 
     # INPUT ================================================
     async def send_input(self, data: str):
-        if self.master_fd is None:
+        await self.send_bytes(data.encode("utf-8"))
+
+    async def send_bytes(self, data: bytes):
+        if self.master_fd is None or not data:
             return
-        self._write_buffer += data.encode("utf-8")
+        self._write_buffer += data
         self._flush_input()
 
     def _flush_input(self):
@@ -321,7 +328,7 @@ class Terminal:
             self._queue_output(text)
 
     def _queue_output(self, text: str):
-        if not self.is_subscribed:
+        if not self._sockets:
             return
         self._pending_out.append(text)
         self._out_event.set()
@@ -335,10 +342,15 @@ class Terminal:
                 continue
             data = "".join(self._pending_out)
             self._pending_out.clear()
-            try:
-                await decky.emit("terminal_output#" + self.id, data)
-            except Exception as e:
-                decky.logger.warning("[terminal][%s] emit failed: %s", self.id, e)
+            for ws in list(self._sockets):
+                if ws.closed:
+                    self._sockets.discard(ws)
+                    continue
+                try:
+                    await ws.send_str(data)
+                except Exception as e:
+                    decky.logger.warning("[terminal][%s] send failed: %s", self.id, e)
+                    self._sockets.discard(ws)
 
     def _ring_bell(self):
         now = time.monotonic()
@@ -347,18 +359,30 @@ class Terminal:
         self._last_bell = now
         asyncio.ensure_future(self.on_bell(self))
 
-    # SUBSCRIPTION =========================================
+    # CONNECTIONS ==========================================
+    # Output only goes to the private WebSocket connections (see io_server.py),
+    # never through Decky events, which Decky logs verbatim.
+    def attach(self, ws) -> None:
+        self._sockets.add(ws)
+
+    def detach(self, ws) -> None:
+        self._sockets.discard(ws)
+        if not self._sockets:
+            self._pending_out.clear()
+
+    @property
+    def is_subscribed(self) -> bool:
+        return bool(self._sockets)
+
     def subscribe(self) -> bool:
-        self.is_subscribed = True
+        # legacy Decky method, output now flows over the I/O server
         return True
 
     def unsubscribe(self) -> bool:
-        self.is_subscribed = False
-        self._pending_out.clear()
         return True
 
     async def send_current_buffer(self):
-        if not self.is_subscribed:
+        if not self._sockets:
             return
         if self.persistent and self.client_tty and not self.completed:
             # tmux repaints the whole screen for our client

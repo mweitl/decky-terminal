@@ -17,9 +17,15 @@ A fork of [Alex4386/decky-terminal](https://github.com/Alex4386/decky-terminal),
   and Ctrl+2 (Quick Access) still work. Shift+Enter sends Meta+Enter (new line in Claude Code).
 - **Updates keep sessions:** Decky runs the uninstall hook before every update, so sessions are only
   ended if the plugin directory is still gone a minute later (a real uninstall).
+- **Private I/O channel:** Decky logs every plugin call argument and event verbatim into
+  `~/.local/share/Steam/logs/webhelper_js.txt`. Keystrokes and terminal output therefore go over a
+  WebSocket on 127.0.0.1 instead, authenticated with a per-start secret sent as the WebSocket
+  subprotocol. Only control calls and terminal ids pass through Decky.
+- **Mouse wheel:** handled by the plugin itself, so scrolling works in tmux history and in apps with
+  mouse support such as Claude Code's fullscreen view.
 - **Fixes:** UTF-8 characters split across reads no longer drop output; window resizing; Esc soft key;
-  terminal titles (OSC 0/2); `useParams` crash on newer Steam builds (upstream #24); keystrokes and output
-  are no longer written to Steam's log files.
+  terminal titles (OSC 0/2); `useParams` crash on newer Steam builds (upstream #24); the plugin no longer
+  logs keystrokes or output to the console.
 
 ## Build
 
