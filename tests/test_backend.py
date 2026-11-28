@@ -20,6 +20,8 @@ decky_stub = types.ModuleType("decky")
 decky_stub.logger = logging.getLogger("decky-test")
 decky_stub.DECKY_PLUGIN_SETTINGS_DIR = os.path.join(_tmp, "settings")
 decky_stub.DECKY_PLUGIN_RUNTIME_DIR = os.path.join(_tmp, "runtime")
+decky_stub.DECKY_PLUGIN_DIR = os.path.join(_tmp, "plugin")
+os.makedirs(decky_stub.DECKY_PLUGIN_DIR)
 os.makedirs(decky_stub.DECKY_PLUGIN_SETTINGS_DIR)
 decky_stub.events = []
 
@@ -88,7 +90,8 @@ class TmuxSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.dt.tmux)
 
     async def asyncTearDown(self):
-        await self.dt.uninstall()
+        await self.dt.unload()
+        await self.dt.tmux.kill_server()
 
     async def start(self):
         tid = await self.dt.create_terminal()
@@ -142,6 +145,22 @@ class TmuxSessionTest(unittest.IsolatedAsyncioTestCase):
 
         await restored.send_input("echo still-$MARK\r")
         self.assertTrue(await wait_for(lambda: "still-persist-42" in output_of(tid)))
+
+    async def test_uninstall_hook_keeps_sessions_for_updates(self):
+        tid, _ = await self.start()
+        # Decky runs the uninstall hook before an update; the plugin dir comes back
+        await self.dt.uninstall(cleanup_delay=0.5)
+        await asyncio.sleep(1.2)
+        self.assertTrue(await self.dt.tmux.has_session(tid))
+
+        # a real removal: the plugin dir is gone when the watchdog checks
+        decky_stub.DECKY_PLUGIN_DIR = os.path.join(_tmp, "removed-plugin")
+        try:
+            await self.dt.uninstall(cleanup_delay=0.5)
+            self.assertTrue(await wait_for(lambda: False, timeout=1.2) is False)
+            self.assertFalse(await self.dt.tmux.has_session(tid))
+        finally:
+            decky_stub.DECKY_PLUGIN_DIR = os.path.join(_tmp, "plugin")
 
     async def test_exit_and_remove(self):
         tid, term = await self.start()

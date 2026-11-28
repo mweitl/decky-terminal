@@ -217,14 +217,29 @@ const Terminal: VFC = () => {
       return true;
     });
 
-    // Keep physical-keyboard keys (Esc, Tab, arrows) away from Steam's UI navigation
+    // Keep key events away from React handlers of Steam's UI further up
     if (xterm.element) {
       for (const type of ['keydown', 'keyup', 'keypress']) {
         xterm.element.addEventListener(type, (ev) => ev.stopPropagation());
       }
     }
-    xterm.textarea?.addEventListener('focus', () => setFocusedTerminal(id));
-    xterm.textarea?.addEventListener('blur', () => setFocusedTerminal(null));
+
+    const textarea = xterm.textarea;
+    if (textarea) {
+      // Steam's Game Mode turns physical keys into controller buttons in a
+      // window capture listener (arrows -> D-pad, Esc -> back, F1/F2 -> menus).
+      // It leaves every key alone when the focused element has a
+      // contenteditable attribute; on a textarea the value changes nothing else.
+      // While Ctrl is held the attribute is dropped, so Ctrl+1 (Steam menu)
+      // and Ctrl+2 (Quick Access) keep working from inside the terminal.
+      const captureKeys = () => textarea.setAttribute('contenteditable', 'false');
+      const releaseKeys = () => textarea.removeAttribute('contenteditable');
+      captureKeys();
+      textarea.addEventListener('keydown', (ev) => { if (ev.key === 'Control') releaseKeys(); });
+      textarea.addEventListener('keyup', (ev) => { if (ev.key === 'Control') captureKeys(); });
+      textarea.addEventListener('focus', () => { captureKeys(); setFocusedTerminal(id, textarea.ownerDocument); });
+      textarea.addEventListener('blur', () => { captureKeys(); setFocusedTerminal(null); });
+    }
     
     // 3. Configure initial size and focus
     console.log('Configuring terminal size...');

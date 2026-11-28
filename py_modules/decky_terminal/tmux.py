@@ -9,6 +9,7 @@ escape delay.
 
 import asyncio
 import os
+import subprocess
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import environment
@@ -140,6 +141,24 @@ class Tmux:
 
     async def refresh_client(self, client_tty: str) -> None:
         await self.run("refresh-client", "-t", client_tty)
+
+    def schedule_cleanup_if_removed(self, plugin_dir: str, delay: float = 60) -> None:
+        """Kill the server later, but only if the plugin directory is gone.
+
+        Decky runs the uninstall hook before every update as well, so the hook
+        cannot tell an update from a real removal. A detached shell outlives the
+        plugin process and decides once the reinstall had time to finish.
+        """
+        script = 'sleep "$1"; [ -d "$2" ] || exec "$3" -L "$4" kill-server'
+        subprocess.Popen(
+            ["/bin/sh", "-c", script, "decky-terminal-cleanup", str(delay), plugin_dir, self.binary, SOCKET_NAME],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=environment.terminal_env(),
+            start_new_session=True,
+            close_fds=True,
+        )
 
     def attach_command(self, terminal_id: str) -> List[str]:
         return [*self.base_args(), "attach-session", "-t", "=" + self.session_name(terminal_id)]

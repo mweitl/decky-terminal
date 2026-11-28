@@ -12,8 +12,11 @@ A fork of [Alex4386/decky-terminal](https://github.com/Alex4386/decky-terminal),
   opens that terminal. In Claude Code set `/config` -> Notifications -> "Terminal bell".
 - **Login shell with a clean environment:** starts your login shell (`bash -l` on SteamOS), so `~/.local/bin`
   (e.g. `claude`) is on `PATH`, with UTF-8 locale and truecolor.
-- **Physical keyboard:** Esc, Tab and arrows go to the terminal instead of Steam's navigation;
-  Shift+Enter sends Meta+Enter (new line in Claude Code).
+- **Physical keyboard:** Game Mode normally turns keys into controller buttons (arrows -> D-pad,
+  Esc -> back, F1/F2 -> menus). Inside the terminal all keys go to the shell instead; Ctrl+1 (Steam menu)
+  and Ctrl+2 (Quick Access) still work. Shift+Enter sends Meta+Enter (new line in Claude Code).
+- **Updates keep sessions:** Decky runs the uninstall hook before every update, so sessions are only
+  ended if the plugin directory is still gone a minute later (a real uninstall).
 - **Fixes:** UTF-8 characters split across reads no longer drop output; window resizing; Esc soft key;
   terminal titles (OSC 0/2); `useParams` crash on newer Steam builds (upstream #24); keystrokes and output
   are no longer written to Steam's log files.

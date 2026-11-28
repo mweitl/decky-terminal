@@ -52,12 +52,17 @@ class DeckyTerminal:
             await terminal.shutdown(kill_session=False)
         self._terminal_sessions = dict()
 
-    async def uninstall(self):
-        for terminal in list(self._terminal_sessions.values()):
-            await terminal.shutdown(kill_session=True)
-        self._terminal_sessions = dict()
-        if self.tmux is not None:
-            await self.tmux.kill_server()
+    async def uninstall(self, cleanup_delay: float = 60):
+        # Decky calls this before every update too: keep the sessions and let
+        # a detached watchdog end them only if the plugin is really removed.
+        if self.tmux is None:
+            for terminal in list(self._terminal_sessions.values()):
+                await terminal.shutdown(kill_session=True)
+            self._terminal_sessions = dict()
+            return
+
+        await self.unload()
+        self.tmux.schedule_cleanup_if_removed(decky.DECKY_PLUGIN_DIR, cleanup_delay)
 
     def is_running(self):
         # Deprecated
