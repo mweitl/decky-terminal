@@ -2,13 +2,14 @@ import {
   DialogButton,
   Field,
   Focusable,
+  Navigation,
   PanelSection,
-  Router,
 } from "@decky/ui";
-import { useState, VFC } from "react";
+import { useEffect, useState, VFC } from "react";
 import { FaCog, FaPlus, FaTimesCircle } from "react-icons/fa";
 import { call } from "@decky/api";
 import { IconDialogButton } from "./common/components";
+import { openTerminal } from "./state";
 
 // interface AddMethodArgs {
 //   left: number;
@@ -21,6 +22,7 @@ interface TerminalResult {
   exitcode?: number;
   is_started: boolean;
   is_completed: boolean;
+  persistent?: boolean;
   title?: string;
 }
 
@@ -48,9 +50,9 @@ const SidePanel: VFC = ({}) => {
   }
 
   const createTerminal = async () => {
-    const result = await call<[], boolean>("create_terminal");
-    if (result) {
-      await getTerminals();
+    const id = await call<[], string | null>("create_terminal");
+    if (id) {
+      openTerminal(id);
     }
   }
 
@@ -61,9 +63,12 @@ const SidePanel: VFC = ({}) => {
     }
   }
 
-  useState(() => {
-    getTerminals()
-  });
+  // titles change while e.g. Claude Code works, so refresh while the panel is open
+  useEffect(() => {
+    getTerminals();
+    const timer = setInterval(getTerminals, 2000);
+    return () => clearInterval(timer);
+  }, []);
 
   return <div style={{ boxSizing: 'border-box', width: '100%', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
     <Field childrenLayout="inline" childrenContainerWidth="max" highlightOnFocus={false} bottomSeparator="none">
@@ -75,8 +80,8 @@ const SidePanel: VFC = ({}) => {
           </div>
         </DialogButton>
         <IconDialogButton onClick={() => {
-          Router.CloseSideMenus();
-          Router.Navigate("/decky-terminal/settings");
+          Navigation.CloseSideMenus();
+          Navigation.Navigate("/decky-terminal/settings");
         }}>
           <FaCog />
         </IconDialogButton>
@@ -85,13 +90,10 @@ const SidePanel: VFC = ({}) => {
     <PanelSection title="Active Terminals">
       {
         result.map((terminal) => 
-          <Field childrenLayout="inline" childrenContainerWidth="max">
+          <Field key={terminal.id} childrenLayout="inline" childrenContainerWidth="max">
             <Focusable style={{ width: 'calc(100% - .5rem)', display: 'flex', alignItems: 'stretch', justifyContent: 'center', gap: '1rem' }}>
               <DialogButton
-                onClick={() => {
-                  Router.CloseSideMenus();
-                  Router.Navigate("/terminals/"+terminal.id);
-                }}
+                onClick={() => openTerminal(terminal.id)}
                 style={{
                   whiteSpace: 'nowrap',
                   overflow: 'hidden',
@@ -100,7 +102,7 @@ const SidePanel: VFC = ({}) => {
                   flexGrow: 1,
                 }}
               >
-                { terminal.title ?? terminal.id }
+                { (terminal.is_completed ? "(exited) " : "") + (terminal.title ?? terminal.id) }
               </DialogButton>
 
               <IconDialogButton

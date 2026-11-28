@@ -1,18 +1,18 @@
 {
-  "name": "decky-terminal",
-  "version": "0.5.3",
+  "name": "decky-terminal-mweitl",
+  "version": "0.6.0",
   "type": "module",
   "description": "A long-awaited terminal plugin that turns your steamdeck into Linux battlestation.",
   "scripts": {
     "build": "rollup -c",
     "watch": "rollup -c -w",
     "local-deploy": "./.vscode/deploy.sh",
-    "build-zip": "./.vscode/build.sh",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build-zip": "./scripts/build-zip.sh",
+    "test": "python3 -m unittest discover -s tests -v"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Alex4386/decky-terminal"
+    "url": "git+https://github.com/mweitl/decky-terminal"
   },
   "keywords": [
     "decky",
@@ -24,9 +24,9 @@
   "author": "Alex4386 <psh010209@gmail.com>",
   "license": "BSD-3-Clause",
   "bugs": {
-    "url": "https://github.com/Alex4386/decky-terminal/issues"
+    "url": "https://github.com/mweitl/decky-terminal/issues"
   },
-  "homepage": "https://github.com/Alex4386/decky-terminal#readme",
+  "homepage": "https://github.com/mweitl/decky-terminal#readme",
   "devDependencies": {
     "@decky/rollup": "^1.0.1",
     "@decky/ui": "^4.10.0",
@@ -41,6 +41,7 @@
     "@decky/api": "^1.1.2",
     "@xterm/addon-attach": "^0.11.0",
     "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-unicode11": "0.8.0",
     "@xterm/xterm": "^5.5.0",
     "react-icons": "^4.12.0",
     "rollup-plugin-import-css": "^3.3.1",
@@ -53,5 +54,8 @@
         "react-dom"
       ]
     }
-  }
+  },
+  "contributors": [
+    "mweitl (fork)"
+  ]
 }

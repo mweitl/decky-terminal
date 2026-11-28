@@ -1,3 +1,37 @@
+# Decky Terminal (mweitl fork)
+
+A fork of [Alex4386/decky-terminal](https://github.com/Alex4386/decky-terminal), tuned for running AI CLIs such as **Claude Code** in Game Mode.
+
+## What is different
+
+- **Persistent sessions:** every terminal runs in a private, invisible tmux server (socket `decky-terminal`).
+  Your shell and anything in it keep running when you close the terminal page, start a game, switch to
+  Desktop Mode or when Decky restarts. Only a reboot ends them. Without tmux it falls back to a plain shell.
+- **Attach from Desktop Mode:** `tmux -L decky-terminal ls` and `tmux -L decky-terminal attach -t dt-<id>`.
+- **Notifications:** a terminal bell from a terminal you are not looking at shows a Steam toast; clicking it
+  opens that terminal. In Claude Code set `/config` -> Notifications -> "Terminal bell".
+- **Login shell with a clean environment:** starts your login shell (`bash -l` on SteamOS), so `~/.local/bin`
+  (e.g. `claude`) is on `PATH`, with UTF-8 locale and truecolor.
+- **Physical keyboard:** Esc, Tab and arrows go to the terminal instead of Steam's navigation;
+  Shift+Enter sends Meta+Enter (new line in Claude Code).
+- **Fixes:** UTF-8 characters split across reads no longer drop output; window resizing; Esc soft key;
+  terminal titles (OSC 0/2); `useParams` crash on newer Steam builds (upstream #24); keystrokes and output
+  are no longer written to Steam's log files.
+
+## Build
+
+SteamOS has no Node.js; use the official tarball, then:
+
+```sh
+npx pnpm@9 install
+npx pnpm@9 build-zip      # -> out/decky-terminal-mweitl.zip
+python3 -m unittest discover -s tests -v
+```
+
+Install the ZIP via Decky -> Settings -> Developer -> Install Plugin from ZIP File.
+
+---
+
 ![Banner](https://github.com/user-attachments/assets/bfe5fa56-0f64-4f16-beb8-e6a46b9c18bd)
 
 <!--

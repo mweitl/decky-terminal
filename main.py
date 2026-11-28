@@ -30,9 +30,12 @@ class Plugin:
     async def set_terminal_title(self, terminal_id: str, title: str) -> bool:
         Plugin.decky_terminal.set_terminal_title(terminal_id, title)
 
-    async def create_terminal(self, terminal_id=None) -> bool:
-        await Plugin.decky_terminal.create_terminal(terminal_id)
-        return True
+    async def create_terminal(self, terminal_id=None) -> Optional[str]:
+        try:
+            return await Plugin.decky_terminal.create_terminal(terminal_id)
+        except Exception as e:
+            decky.logger.exception("[terminal][ERROR] create_terminal failed: %s", e)
+            return None
 
     async def remove_terminal(self, terminal_id) -> bool:
         try:
@@ -104,10 +107,13 @@ class Plugin:
         return await Plugin.decky_terminal.set_default_shell(shell)
 
     async def _main(self):
-        pass
+        await Plugin.decky_terminal.setup()
 
     async def _unload(self):
-        pass
+        await Plugin.decky_terminal.unload()
+
+    async def _uninstall(self):
+        await Plugin.decky_terminal.uninstall()
 
     async def _migration(self):
         pass

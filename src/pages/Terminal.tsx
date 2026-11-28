@@ -12,12 +12,36 @@ import { call, addEventListener, removeEventListener } from "@decky/api";
 import { VFC, useRef, useState, useEffect } from "react";
 import { IDisposable, Terminal as XTermTerminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
 import XTermCSS from "../common/xterm_css";
 import { FaArrowDown, FaArrowLeft, FaArrowRight, FaArrowUp, FaChevronCircleLeft, FaExpand, FaKeyboard, FaTerminal } from "react-icons/fa";
 import { IconDialogButton } from "../common/components";
+import { getLastOpenedTerminal, setFocusedTerminal } from "../state";
+
+const DEFAULT_FONT_FAMILY = "Hack, 'DejaVu Sans Mono', 'Noto Sans Mono', monospace";
+
+// @decky/ui derives useParams from Steam's minified router; on some Steam
+// builds it is undefined (upstream issue #24). The check is constant per
+// session, so the hook order stays stable.
+const hasUseParams = typeof useParams === 'function';
+
+const useTerminalId = (): string => {
+  let params: any = {};
+  if (hasUseParams) {
+    try {
+      params = useParams() ?? {};
+    } catch (e) {
+      console.error('useParams failed', e);
+    }
+  }
+  if (params?.id) return params.id;
+
+  const fromPath = window.location.pathname.match(/\/terminals\/([^/?#]+)/);
+  return fromPath?.[1] ?? getLastOpenedTerminal() ?? '';
+};
 
 const Terminal: VFC = () => {
-  const { id } = useParams() as any;
+  const id = useTerminalId();
   const [loaded, setLoaded] = useState(false);
   const [fullScreen, setFullScreen] = useState(false);
   const [title, setTitle] = useState<string | null>(null);
@@ -34,7 +58,6 @@ const Terminal: VFC = () => {
 
   const sendInput = async (input: string) => {
     await call<[terminal_id: string, input: string], void>("send_terminal_input", id, input);
-    console.log('sending Input:', input);
   };
 
   const wrappedConnectIO = async () => {
@@ -74,7 +97,6 @@ const Terminal: VFC = () => {
         }
         console.log('Opening xterm first...');
         await xterm.open(xtermDiv.current);
-        xterm.write('--- xterm test message ---\r\n');
       }
 
       if (localConfig && xterm) {
@@ -99,8 +121,7 @@ const Terminal: VFC = () => {
       console.log('Getting terminal...');
       const terminalResult = await call<[terminal_id: string], number>("get_terminal", id);
       if (terminalResult === null) {
-        xterm?.write("--- Terminal Not Found ---");
-        window.location.href = '/';
+        xterm?.write("\x1b[2m--- Terminal not found. Open it again from the side panel. ---\x1b[0m\r\n");
         return;
       }
       console.log('Terminal result:', { terminalResult, id });
@@ -126,14 +147,12 @@ const Terminal: VFC = () => {
 
       console.log('Attaching onData handler...');
       xtermOnDataRef.current = xterm.onData((data: string) => {
-        console.log('xterm onData triggered:', data);
         sendInput(data);
       });
       console.log('onData handler attached');
 
       // Set up event listener for terminal output first
       const unsubscribe = addEventListener<[string]>(`terminal_output#${id}`, function terminalOutput(data) {
-        console.log('Terminal output:', data);
         xterm.write(data);
       });
 
@@ -181,6 +200,31 @@ const Terminal: VFC = () => {
     console.log('Opening xterm...');
     await xterm.open(div);
     console.log('xterm opened, element:', xterm.element);
+
+    // Unicode 11 widths keep TUIs like Claude Code aligned (emoji, symbols)
+    xterm.loadAddon(new Unicode11Addon());
+    xterm.unicode.activeVersion = '11';
+
+    // Shift+Enter: AI CLIs treat Meta+Enter (ESC CR) as "new line" without sending
+    xterm.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
+      if (ev.key === 'Enter' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        if (ev.type === 'keydown') {
+          sendInput('\x1b\r');
+        }
+        ev.preventDefault();
+        return false;
+      }
+      return true;
+    });
+
+    // Keep physical-keyboard keys (Esc, Tab, arrows) away from Steam's UI navigation
+    if (xterm.element) {
+      for (const type of ['keydown', 'keyup', 'keypress']) {
+        xterm.element.addEventListener(type, (ev) => ev.stopPropagation());
+      }
+    }
+    xterm.textarea?.addEventListener('focus', () => setFocusedTerminal(id));
+    xterm.textarea?.addEventListener('blur', () => setFocusedTerminal(null));
     
     // 3. Configure initial size and focus
     console.log('Configuring terminal size...');
@@ -214,9 +258,10 @@ const Terminal: VFC = () => {
   useEffect(() => {
     console.log('Creating xterm instance');
     const xterm = new XTermTerminal({
-      //scrollback: 0,
       allowProposedApi: true,
       cursorBlink: true,
+      fontFamily: DEFAULT_FONT_FAMILY,
+      scrollback: 5000,
 
       rows: 10,
     });
@@ -282,6 +327,7 @@ const Terminal: VFC = () => {
         xtermRef.current.clear();
       }
 
+      setFocusedTerminal(null);
       setFullScreen(false)
     };
   }, [id, xtermRef.current, xtermDiv.current]);
@@ -455,7 +501,9 @@ const Terminal: VFC = () => {
           (config?.extra_keys && (!fullScreen || config?.handheld_mode)) && 
             <Focusable style={{ overflowX: 'scroll', display: 'flex', gap: '1rem', padding: '.5rem', width: 'fit-content', maxWidth: 'calc(100% - 2rem)', margin: '0 auto' }}>
               <div style={{ display: 'flex', justifyContent: 'center', gap: '.5rem' }}>
-                <IconDialogButton onClick={() => sendInput('')}>Esc</IconDialogButton>
+                <IconDialogButton onClick={() => sendInput('\x1b')}>Esc</IconDialogButton>
+                <IconDialogButton onClick={() => sendInput('\t')}>Tab</IconDialogButton>
+                <IconDialogButton onClick={() => sendInput('\x1b[Z')}>⇧Tab</IconDialogButton>
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'center', gap: '.5rem'}}>
