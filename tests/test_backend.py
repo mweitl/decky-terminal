@@ -176,6 +176,28 @@ class TmuxSessionTest(unittest.IsolatedAsyncioTestCase):
         await client.ws.send_bytes(b"echo bin-\xc3\xb6k\r")
         self.assertTrue(await wait_for(lambda: "bin-ök" in client.text()), client.text()[-300:])
 
+    async def test_view_opened_later_gets_terminal_modes(self):
+        tid, term, client = await self.start()
+        # an app turns on mouse tracking and bracketed paste, like Claude Code
+        await client.send(i="printf '\\033[?1003h\\033[?1006h\\033[?2004h'; echo modes-on; sleep 30\r")
+        self.assertTrue(await wait_for(lambda: "modes-on" in client.text()), client.text()[-300:])
+        first_pid = term.process.pid
+
+        # the page is opened again: a blank xterm that has to learn the modes
+        view = await self.connect(tid)
+        for mode in ("\x1b[?1003h", "\x1b[?1006h", "\x1b[?2004h"):
+            self.assertTrue(await wait_for(lambda: mode in view.text()), repr(view.text()[-300:]))
+        self.assertTrue(await wait_for(lambda: "modes-on" in view.text()))
+
+        # exactly one client of ours: the old one is gone, the session kept running
+        self.assertNotEqual(term.process.pid, first_pid)
+        rc, clients = await self.dt.tmux.run("list-clients", "-t", "=" + self.dt.tmux.session_name(tid))
+        self.assertEqual(len(clients.strip().splitlines()), 1, clients)
+        rc, cmd = await self.dt.tmux.run(
+            "display", "-p", "-t", "=" + self.dt.tmux.session_name(tid) + ":", "#{pane_current_command}"
+        )
+        self.assertEqual(cmd.strip(), "sleep")
+
     async def test_rejects_wrong_secret_and_unknown_terminal(self):
         tid, _, _ = await self.start()
         with self.assertRaises(aiohttp.WSServerHandshakeError) as ctx:

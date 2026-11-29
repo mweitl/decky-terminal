@@ -130,6 +130,7 @@ class Terminal:
         self._closing = False
         self._last_bell = 0.0
         self._tasks: List[asyncio.Task] = []
+        self._attach_lock = asyncio.Lock()
 
         decky.logger.info("[terminal][%s] created (persistent=%s)", self.id, self.persistent)
 
@@ -177,6 +178,29 @@ class Terminal:
         self._loop.add_reader(master_fd, self._on_readable)
         self._tasks.append(asyncio.ensure_future(self._wait_process(self.process)))
 
+    async def _reattach(self):
+        """Replace our tmux client with a new one; the session is untouched."""
+        async with self._attach_lock:
+            if self._closing:
+                return
+            await self._replace_client()
+
+    async def _replace_client(self):
+        old = self.process
+        # cleared first, so _wait_process ignores the old client's exit
+        self.process = None
+        # stop forwarding the old client's output; the hangup also ends it
+        self._close_pty()
+        if old is not None and old.returncode is None:
+            try:
+                os.killpg(old.pid, signal.SIGHUP)
+            except ProcessLookupError:
+                pass
+        # a partial UTF-8 sequence or escape from the old client must not leak
+        self._decoder.reset()
+        self._scanner = OutputScanner()
+        await self._spawn()
+
     async def _wait_process(self, process: asyncio.subprocess.Process):
         code = await process.wait()
         if process is not self.process or self._closing:
@@ -189,8 +213,10 @@ class Terminal:
             # client died but the session is alive: re-attach
             decky.logger.warning("[terminal][%s] tmux client exited (%s), re-attaching", self.id, code)
             await asyncio.sleep(0.5)
-            if not self._closing:
-                await self._spawn()
+            async with self._attach_lock:
+                # skipped if a view re-attached in the meantime
+                if not self._closing and self.process is process:
+                    await self._spawn()
             return
 
         self.completed = True
@@ -384,9 +410,14 @@ class Terminal:
     async def send_current_buffer(self):
         if not self._sockets:
             return
-        if self.persistent and self.client_tty and not self.completed:
-            # tmux repaints the whole screen for our client
-            await self.tmux.refresh_client(self.client_tty)
+        if self.persistent and not self.completed and not self._closing:
+            # A view starts as a blank xterm. `refresh-client` would only
+            # repaint: tmux sends terminal modes (mouse tracking, bracketed
+            # paste, alternate screen) when a client attaches and when they
+            # change, so a view opened later never learns them and the mouse
+            # wheel stops reaching apps like Claude Code. A fresh client sends
+            # the complete setup plus a repaint.
+            await self._reattach()
             return
         if self._replay:
             self._queue_output(codecs.decode(bytes(self._replay), "utf-8", errors="replace"))

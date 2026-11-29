@@ -139,9 +139,6 @@ class Tmux:
     async def kill_server(self) -> None:
         await self.run("kill-server")
 
-    async def refresh_client(self, client_tty: str) -> None:
-        await self.run("refresh-client", "-t", client_tty)
-
     def schedule_cleanup_if_removed(self, plugin_dir: str, delay: float = 60) -> None:
         """Kill the server later, but only if the plugin directory is gone.
 
